@@ -10,16 +10,19 @@ Anything outside this subset is a compile error that names the line and the cons
 | JavaScript | Rholang |
 |---|---|
 | `42`, `"s"`, `true`, `null` / `undefined` | `42`, `"s"`, `true`, `Nil` |
-| `[a, b]` | list `[a, b]` |
+| `[a, b]`, `[a, ...xs]` | list `[a, b]`, concatenation `[a] ++ xs` |
 | `{ k: v }` (no methods) | map `{"k": v}` |
-| `{}` | a fresh unforgeable name (`new u`) |
+| `{}`, `harden({})` | an empty map: a record, as `passStyleOf` has it |
+| `Far('x', {})` | a fresh unforgeable name (`new u`): an identity with no methods |
 | `` `x is ${x}` `` | `"x is ${0}" %% {"0": x}` |
 | `a + b`, `-`, `*`, `/`, `%`, `<` … | the same operator; `+` with a string literal is `++` |
 | `===` / `!==`, `&&` / `\|\|`, `!` | `==` / `!=`, `and` / `or`, `not` |
 | `o.k`, `o["k"]`, `xs[0]`, `xs.length` | `o.get("k")`, `xs.nth(0)`, `xs.length()` |
 | `const x = e` | `x` is a process variable bound to the value |
 | `let x = e`, later assigned | a **cell**: a channel holding one value |
-| `const [a, b] = e`, `const { _0: a, _1: b } = e` | `match e { [a, b] => … }`, tuple `(a, b)` |
+| `const [a, b, ...r] = e`, `const { _0: a, _1: b } = e` | `match e { [a, b ...r] => … }` (a shorter list throws; extra elements are ignored), tuple `(a, b)` |
+| `([k, n]) => …`, `({ a, b }) => …` | the same patterns, matched against the argument |
+| `(a, b = d) => …` | one contract per number of arguments; the shorter ones fill in defaults, each seeing the parameters before it, and forward |
 | `const { k } = e` | `k` bound to `e.get("k")` |
 
 A cell is read with a peek (`for (@v <<- cell)`). An assignment whose right-hand side needs no
@@ -37,8 +40,10 @@ no other writer can interleave. Otherwise the value is computed first and then s
 | `E(o).m(a);` as a statement, not awaited | `o!("m", a)`: send, don't wait (Rholang style) |
 | `await Promise.all([f(), g()])` | start both, then `for (@a <- r1; @b <- r2)` |
 | `xs.contains(x)`, `m.union(n)` … (not awaited) | Rholang's own method on the data value |
+| `xs.map(f)`, `forEach`, `filter`, `every`, `some`, `find`, `findIndex`, `reduce(f, init)`, `sort(f)`, `includes(x)`, `indexOf(x)` | a call on the array prelude (`lib/arrays.js`), linked in when used: callbacks run one at a time, a throw ends the call, a callback's answer counts as true only if it is `true`, and `sort` answers a new list |
 | `new Map()`, `new WeakMap()` | a cell holding a Rholang map; `get`, `set`, `has`, `delete` |
 | `import x from 'rho:registry:lookup'` | `new x(`rho:registry:lookup`)` |
+| `import { f } from './m.js'`, `export const f = …`, `export { g as f }` | one program: each module once, each export a channel at the top whose contract answers with the value (see below) |
 | `export default async function main() {…}` | the program; what it returns is sent to `rho:rchain:deployId` |
 
 Functions and objects declared in a block are created up front, so they can call each other in
@@ -49,14 +54,34 @@ function that made it updates that function's cell.
 `harden`, `Far`, `E`, `Nat` and `tuple` come from `@endo/*`, `@agoric/*` or `@rhovision-org/js2rho`.
 `Nat(x)` checks that `x` is a natural number.
 
+## Modules
+
+`compileProgram(entry, readModule)`, which the `js2rho` command uses, links the entry module
+and every module it reaches by relative imports into one Rholang program:
+
+- each module is compiled once, however many modules import it, as ES modules are singletons;
+- each export is a channel declared by the `new` at the top. Once its declaration has run, the
+  exporting module answers every request on that channel with the value;
+- an importing module asks each of its imports once, then runs its body;
+- only named imports and exports; an import cycle is an error, since each module of one would
+  wait on the next. Only the entry module may `export default` a main function.
+
+A module with Rholang of its own is a **primitive**: `compileProgram`'s `findPrimitive` (in the
+`js2rho` command, a `.rho` file beside the `.js`) supplies that Rholang, which is linked instead
+of compiling the JS. It defines a contract on each name the JS exports. `jessie-lib/` holds
+these.
+
+`compileModule` compiles one module, and refuses relative imports and named exports.
+
 ## Control flow
 
 | JavaScript | Rholang |
 |---|---|
-| `if (c) {…} else {…}` | `if (c) {…} else {…}`; what follows runs once, through a join channel |
+| `if (c) {…} else {…}` | `if (c) {…} else {…}`; what follows runs once, through a join channel, or in the one branch that doesn't always leave. A test that isn't surely boolean is a `match` on JS's falsy values (`false \/ Nil \/ 0 \/ ""`), since Rholang's `if` stops on anything but a Bool |
 | `switch (x) { case 1: … }` | `match x { 1 => {…} _ => {…} }`; cases don't fall through |
 | `c ? a : b` | an `if` that sends the chosen value on a join channel |
-| recursion | recursion (there are no loops yet) |
+| recursion | recursion |
+| `for (const x of xs) {…}` | a recursive contract over the list: `[]` ends it, `[x ...rest]` runs the body and goes round with `rest`; `continue`, `break` and `return` work; `x` may be a pattern |
 | `console.log(x)` | `stdout!(x)`; it runs in parallel with what follows |
 
 ## Errors
@@ -64,8 +89,11 @@ function that made it updates that function's cell.
 Rholang has no exceptions ([#10](https://github.com/rhovision-org/js2rho/issues/10)), so js2rho
 carries them on the return channel.
 
-- `throw e` sends the marked value `{"js2rho:throw": e}` on the function's return channel,
-  instead of a result. A failed `Nat(x)` check throws `["not a natural number", x]`.
+- `Error(msg)`, `TypeError(msg)` and `RangeError(msg)`, called without `new` as Jessie writes them,
+  are data: `{"name": "TypeError", "message": msg}`.
+- `throw e` sends the marked value `(*js2rhoThrow, e)` on the function's return channel instead
+  of a result. `js2rhoThrow` is an unforgeable name the program declares at its top, so no value
+  JS code makes can pass for a throw. A failed `Nat(x)` check throws `["not a natural number", x]`.
 - Every call site matches the answer it gets. A marked value skips the rest of the calling
   function and is passed on to that function's own caller, and so on up the chain.
 - `try { … } catch (err) { … }` catches it: inside the block, a throw goes to the catch clause,
@@ -83,10 +111,11 @@ rholo's behaviour, and no translation can catch it.
 
 ## Not yet
 
-- `for`/`while` loops, `class`, `this` (and so exos' `this.state`, Oros-AI/value-games#74),
-  getters, spread, destructuring parameters, and `finally`;
-- modules other than `rho:` names and the built-ins above, such as the `./lib/*.js` shims that
-  `CrowdFund.js` and `iddb.js` import;
+- `for`/`while` loops other than `for…of` over a list, `undefined` passed for a defaulted
+  parameter (only a missing argument takes the default), `class`, `this` (and so exos' `this.state`, Oros-AI/value-games#74),
+  getters, object spread, and `finally`;
+- namespace imports (`import * as m from './m.js'`), default imports of local modules, and
+  `export … from`;
 - non-integer numbers.
 
 ## Which language is a source in?
